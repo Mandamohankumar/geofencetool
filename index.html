@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Shareable Geofence Tool</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<style>
+  body { margin:0; padding:0; display:flex; font-family: Arial, sans-serif; }
+  #map { height:100vh; width:70%; }
+  #side { width:30%; background:#f2f2f2; padding:10px; box-sizing:border-box; overflow-y:auto; }
+  h3, h4 { margin:8px 0; }
+  #controls input { width:100%; padding:6px; margin-bottom:8px; box-sizing:border-box; }
+  button {
+    padding:8px 12px; width:100%; background:#007bff; color:white;
+    border:none; cursor:pointer; border-radius:4px; margin-bottom:8px;
+  }
+  button:hover { background:#0056b3; }
+  .geofence-item {
+    background:white; padding:8px; margin-bottom:8px;
+    border:1px solid #ccc; border-radius:6px;
+  }
+  .geofence-item input {
+    width:100%; margin-top:4px; padding:4px; box-sizing:border-box;
+  }
+  .btn-delete { background:#d9534f !important; }
+  .btn-small { width:32%; display:inline-block; margin-top:6px; }
+  #share-url {
+    width:100%; height:60px; box-sizing:border-box;
+    padding:6px; margin-top:4px; resize:vertical;
+  }
+  .section {
+    margin-bottom:14px;
+    border-bottom:1px solid #ddd;
+    padding-bottom:10px;
+  }
+</style>
+</head>
+
+<body>
+
+<div id="side">
+  <div class="section">
+    <h3>Geofence Controls</h3>
+    <div id="controls">
+      <input id="address" placeholder="Enter address or location">
+      <input id="label" placeholder="Enter label (optional)">
+      <input id="radius" type="number" min="0.1" value="5" step="0.5" placeholder="Radius in km">
+      <button onclick="addGeofence()">Add Geofence</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <h4>Geofence List</h4>
+    <div id="geofence-list"></div>
+  </div>
+
+  <div class="section">
+    <h4>Shareable Link</h4>
+    <button onclick="generateShareLink()">Generate Share Link</button>
+    <textarea id="share-url" readonly placeholder="Click 'Generate Share Link' to get URL"></textarea>
+    <small>Copy this URL and share it. Opening it will load the same geofences.</small>
+  </div>
+</div>
+
+<div id="map"></div>
+
+<script>
+// ---- Map Setup ----
+var map = L.map('map').setView([20.5937, 78.9629], 5);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19,
+  attribution: '© OpenStreetMap contributors'
+}).addTo(map);
+
+// ---- Geofence Storage ----
+// id -> {lat, lon, label, radiusKm, color, circle, marker}
+var geofenceID = 0;
+var geofences = {};
+
+// ---- Utility: Base64 encode/decode for Unicode-safe JSON in URL ----
+function encodeData(obj) {
+  var json = JSON.stringify(obj);
+  return btoa(encodeURIComponent(json));
+}
+
+function decodeData(str) {
+  var json = decodeURIComponent(atob(str));
+  return JSON.parse(json);
+}
+
+// ---- Utility: Get URL parameter ----
+function getURLParam(name) {
+  var params = new URLSearchParams(window.location.search);
+  return params.get(name);
+}
+
+// ---- Add Geofence via Address Search ----
+function addGeofence() {
+  var address = document.getElementById("address").value;
+  var label = document.getElementById("label").value.trim();
+  var radiusKm = parseFloat(document.getElementById("radius").value);
+
+  if (!address.trim()) {
+    alert("Enter a valid location!");
+    return;
+  }
+  if (isNaN(radiusKm) || radiusKm <= 0) {
+    alert("Enter a valid radius in km!");
+    return;
+  }
+
+  fetch("https://nominatim.openstreetmap.org/search?format=json&q=" + encodeURIComponent(address))
+    .then(res => res.json())
+    .then(data => {
+      if (!data.length) {
+        alert("Location not found!");
+        return;
+      }
+
+      var lat = parseFloat(data[0].lat);
+      var lon = parseFloat(data[0].lon);
+      if (!label) label = address;
+
+      createGeofence(lat, lon, label, radiusKm, true);
+    })
+    .catch(err => {
+      console.error(err);
+      alert("Error while searching address.");
+    });
+}
+
+// ---- Core: Create geofence object + UI + map elements ----
+function createGeofence(lat, lon, label, radiusKm, adjustView, color) {
+  var id = geofenceID++;
+  var fenceColor = color || "#007bff"; // default blue
+
+  var circle = L.circle([lat, lon], {
+    radius: radiusKm * 1000,
+    color: fenceColor,
+    fillColor: fenceColor,
+    fillOpacity: 0.3
+  }).addTo(map);
+
+  var marker = L.marker([lat, lon]).addTo(map);
+
+  circle.bindPopup(label + "<br>" + radiusKm + " km");
+  marker.bindPopup(label);
+
+  geofences[id] = {
+    lat: lat,
+    lon: lon,
+    label: label,
+    radiusKm: radiusKm,
+    color: fenceColor,
+    circle: circle,
+    marker: marker
+  };
+
+  addToList(id, label, radiusKm, fenceColor);
+
+  if (adjustView) {
+    map.setView([lat, lon], 12);
+  }
+}
+
+// ---- Add list UI entry ----
+function addToList(id, label, radiusKm, color) {
+  var list = document.getElementById("geofence-list");
+
+  var div = document.createElement("div");
+  div.className = "geofence-item";
+  div.id = "item-" + id;
+
+  div.innerHTML = ''
+    + '<strong>ID: ' + id + '</strong><br>'
+    + '<label>Label:</label>'
+    + '<input id="label-' + id + '" value="' + label.replace(/"/g, '&quot;') + '">'
+    + '<label>Radius (km):</label>'
+    + '<input id="radius-' + id + '" type="number" min="0.1" step="0.1" value="' + radiusKm + '">'
+    + '<label>Colour:</label>'
+    + '<input id="color-' + id + '" type="color" value="' + color + '">'
+    + '<button class="btn-small" onclick="updateGeofence(' + id + ')">Update</button>'
+    + '<button class="btn-small" onclick="updateGeofenceColor(' + id + ')">Apply Colour</button>'
+    + '<button class="btn-small btn-delete" onclick="deleteGeofence(' + id + ')">Delete</button>';
+
+  list.appendChild(div);
+}
+
+// ---- Update geofence properties (label + radius) ----
+function updateGeofence(id) {
+  var obj = geofences[id];
+  if (!obj) return;
+
+  var newLabel = document.getElementById("label-" + id).value.trim();
+  var newRadiusKm = parseFloat(document.getElementById("radius-" + id).value);
+
+  if (!newLabel) newLabel = obj.label;
+  if (isNaN(newRadiusKm) || newRadiusKm <= 0) {
+    alert("Enter valid radius!");
+    return;
+  }
+
+  obj.label = newLabel;
+  obj.radiusKm = newRadiusKm;
+
+  obj.circle.setRadius(newRadiusKm * 1000);
+  obj.marker.bindPopup(newLabel);
+  obj.circle.bindPopup(newLabel + "<br>" + newRadiusKm + " km");
+}
+
+// ---- Update geofence colour ----
+function updateGeofenceColor(id) {
+  var obj = geofences[id];
+  if (!obj) return;
+
+  var newColor = document.getElementById("color-" + id).value;
+  if (!newColor) return;
+
+  obj.color = newColor;
+  obj.circle.setStyle({
+    color: newColor,
+    fillColor: newColor
+  });
+}
+
+// ---- Delete geofence ----
+function deleteGeofence(id) {
+  var obj = geofences[id];
+  if (!obj) return;
+
+  obj.circle.remove();
+  obj.marker.remove();
+  delete geofences[id];
+
+  var div = document.getElementById("item-" + id);
+  if (div) div.remove();
+}
+
+// ---- Generate shareable link (includes colour) ----
+function generateShareLink() {
+  var arr = [];
+  for (var id in geofences) {
+    var g = geofences[id];
+    arr.push({
+      lat: g.lat,
+      lon: g.lon,
+      label: g.label,
+      radiusKm: g.radiusKm,
+      color: g.color
+    });
+  }
+
+  if (arr.length === 0) {
+    alert("No geofences to share!");
+    return;
+  }
+
+  var encoded = encodeData(arr);
+  var url = window.location.origin + window.location.pathname + "?data=" + encoded;
+
+  document.getElementById("share-url").value = url;
+}
+
+// ---- Load from URL if ?data= is present ----
+function loadFromURL() {
+  var dataParam = getURLParam("data");
+  if (!dataParam) return;
+
+  try {
+    var arr = decodeData(dataParam);
+    if (!Array.isArray(arr)) return;
+
+    var bounds = [];
+    arr.forEach(function(g) {
+      createGeofence(g.lat, g.lon, g.label || "Geofence", g.radiusKm || 1, false, g.color);
+      bounds.push([g.lat, g.lon]);
+    });
+
+    if (bounds.length > 0) {
+      map.fitBounds(bounds);
+    }
+  } catch (e) {
+    console.error("Failed to load geofences from URL:", e);
+  }
+}
+
+// ---- On page load ----
+loadFromURL();
+</script>
+
+</body>
+</html>
